@@ -1,0 +1,141 @@
+#include <iostream>
+#include <cstdlib>
+#include <vector>
+#include <string>
+#include <random>
+#include <chrono>
+#include <iomanip>
+#include <algorithm>
+#include <immintrin.h> // Для AVX
+
+using namespace std;
+
+// Оптимизированный класс матрицы: данные лежат ОДНИМ куском в памяти
+class Matrix {
+public:
+    size_t n;
+    double* data;
+
+    Matrix(size_t size) : n(size) {
+        size_t total_bytes = n * n * sizeof(double);
+
+        // Важно: размер (size) должен быть кратен выравниванию (alignment)
+        // Поэтому мы округляем размер вверх до ближайшего кратного 32
+        size_t alignment = 32;
+        size_t alloc_size = (total_bytes + alignment - 1) & ~(alignment - 1);
+
+        // aligned_alloc(выравнивание, размер)
+        data = (double*)aligned_alloc(alignment, alloc_size);
+
+        fillZero();
+    }
+
+    ~Matrix() {
+        // Память от aligned_alloc освобождается обычным free
+        free(data);
+    }
+
+    void fillZero() { fill(data, data + n * n, 0.0); }
+    double& operator()(size_t i, size_t j) { return data[i * n + j]; }
+    const double& operator()(size_t i, size_t j) const { return data[i * n + j]; }
+    double* getRow(size_t i) { return &data[i * n]; }
+    const double* getRow(size_t i) const { return &data[i * n]; }
+};
+
+// 1. Базовый DGEMM (i-j-k) - Самый медленный
+void dgemm(const Matrix& A, const Matrix& B, Matrix& C) {
+    size_t n = A.n;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = 0; j < n; j++) {
+            double sum = 0;
+            for (size_t k = 0; k < n; k++) {
+                sum += A(i, k) * B(k, j);
+            }
+            C(i, j) = sum;
+        }
+    }
+}
+
+// 4. Opt 1: Перестановка циклов (i-k-j) - Линейный доступ
+void dgemmOpt1(const Matrix& A, const Matrix& B, Matrix& C) {
+    size_t n = A.n;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < n; k++) {
+            double aik = A(i, k);
+            const double* bRow = B.getRow(k);
+            double* cRow = C.getRow(i);
+            for (size_t j = 0; j < n; j++) {
+                cRow[j] += aik * bRow[j];
+            }
+        }
+    }
+}
+
+// 5. Opt 2: Блочное умножение
+void dgemmOpt2(const Matrix& A, const Matrix& B, Matrix& C, size_t bs) {
+    size_t n = A.n;
+    for (size_t i0 = 0; i0 < n; i0 += bs) {
+        size_t i_end = min(i0 + bs, n);
+        for (size_t j0 = 0; j0 < n; j0 += bs) { // j0 теперь второй!
+            size_t j_end = min(j0 + bs, n);
+            for (size_t k0 = 0; k0 < n; k0 += bs) {
+                size_t k_end = min(k0 + bs, n);
+
+                // Внутренние циклы вычислений
+                for (size_t i = i0; i < i_end; i++) {
+                    double* cRow = C.getRow(i);
+                    for (size_t k = k0; k < k_end; k++) {
+                        double aik = A(i, k);
+                        const double* bRow = B.getRow(k);
+                        // Этот цикл — самое «узкое» место
+                        for (size_t j = j0; j < j_end; j++) {
+                            cRow[j] += aik * bRow[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// 6. Opt 3: Векторизация AVX + FMA
+void dgemmOpt3(const Matrix& A, const Matrix& B, Matrix& C) {
+    size_t n = A.n;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < n; k++) {
+            __m256d a_vec = _mm256_set1_pd(A(i, k));
+            const double* bRow = B.getRow(k);
+            double* cRow = C.getRow(i);
+            for (size_t j = 0; j < n; j += 4) { // Обработка по 4 double за раз
+                __m256d b_vec = _mm256_loadu_pd(&bRow[j]);
+                __m256d c_vec = _mm256_loadu_pd(&cRow[j]);
+                __m256d res = _mm256_fmadd_pd(a_vec, b_vec, c_vec);
+                _mm256_storeu_pd(&cRow[j], res);
+            }
+        }
+    }
+}
+
+int main(int argc, char* argv[]) {
+    size_t n = (argc > 1) ? stoi(argv[1]) : 1000;
+    size_t blockSize = (argc > 2) ? stoi(argv[2]) : 64;
+
+    Matrix A(n), B(n), C(n);
+    // ... тут заполнение случайными числами ...
+
+    auto measure = [&](string name, auto func) {
+        C.fillZero();
+        auto s = chrono::high_resolution_clock::now();
+        func();
+        auto e = chrono::high_resolution_clock::now();
+        cout << name << ": " << chrono::duration<double>(e - s).count() << "s\n";
+        };
+
+    measure("Base DGEMM", [&]() { dgemm(A, B, C); });
+    measure("Opt1 (i-k-j)", [&]() { dgemmOpt1(A, B, C); });
+    measure("Opt2 (Block)", [&]() { dgemmOpt2(A, B, C, blockSize); });
+    measure("Opt3 (AVX)", [&]() { dgemmOpt3(A, B, C); });
+
+    return 0;
+}
